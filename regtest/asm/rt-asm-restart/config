@@ -1,0 +1,65 @@
+type=driver
+plumed_modules=asm
+mpiprocs=6
+# three replicas with two processes each
+common="--multi 3 --length-units A --mc chain.mc --timestep 0.001"
+arg="$common --plumed plumed.dat --ixyz traj.xyz"
+extra_files="../trajectories/chain.awk ../trajectories/chain.mc"
+
+function plumed_regtest_before() {
+  for i in 0 1 2 ; do
+    awk -v i=$i -v nnodes=3 -v nframes=300 -f chain.awk > traj.$i.xyz
+    awk -v i=$i -v nnodes=3 -v nframes=180 -f chain.awk > head.$i.xyz
+    awk -v i=$i -v nnodes=3 -v nframes=7 -f chain.awk > start.$i.xyz
+    # the state saved at production step 145 is the one after frame 154
+    awk -v i=$i -v nnodes=3 -v nframes=300 -v first=155 -f chain.awk > tail.$i.xyz
+  done
+}
+
+function plumed_regtest_after() {
+  # every run should give the same results as the uninterrupted one
+  for n in file checkpoint preparation exchange step ; do
+    mkdir $n
+    cp chain.mc plumed.dat $n
+  done
+
+  cd file
+  cp ../145.ck ../0.string ../50.string ../100.string .
+  { echo RESTART ; sed 's/TEMP=300/TEMP=300 STATE_RFILE=145.ck/' ../plumed.dat ; } > plumed.dat
+  $mpi $plumed driver $common --plumed plumed.dat --ixyz ../tail.xyz > out 2> err
+  cd ../checkpoint
+  { echo CHECKPOINT STRIDE=157 ; cat ../plumed.dat ; } > plumed.dat
+  $mpi $plumed driver $common --plumed plumed.dat --ixyz ../head.xyz > out1 2> err1
+  $mpi $plumed driver $common --plumed plumed.dat --ixyz ../traj.xyz --restart-from-checkpoint plumed.cpt > out2 2> err2
+  cd ../preparation
+  { echo CHECKPOINT STRIDE=5 ; cat ../plumed.dat ; } > plumed.dat
+  $mpi $plumed driver $common --plumed plumed.dat --ixyz ../start.xyz > out1 2> err1
+  $mpi $plumed driver $common --plumed plumed.dat --ixyz ../traj.xyz --restart-from-checkpoint plumed.cpt > out2 2> err2
+  cd ../exchange
+  $mpi $plumed driver $common --plumed plumed.dat --ixyz ../traj.xyz --debug-grex 7 > out 2> err
+  cd ../step
+  $mpi $plumed driver $common --plumed plumed.dat --ixyz ../traj.xyz --initial-step 5000 > out 2> err
+  cd ..
+
+  for n in file checkpoint preparation exchange step ; do
+    for f in colvar.0 colvar.1 colvar.2 150.string 250.string convergence.dat force_constants.dat node_positions.dat 290.ck ; do
+      rm -f a b
+      case $n/$f in
+      # the part that was run
+      file/colvar.*)
+        grep -v '^#' $f | awk 'NR>155{print $2,$3}' > a
+        grep -v '^#' $n/$f | awk '{print $2,$3}' > b ;;
+      file/force_constants.dat|file/node_positions.dat)
+        tail -n 3 $f > a
+        cp $n/$f b ;;
+      */colvar.*)
+        grep -v '^#' $f | awk '{print $2,$3}' > a
+        grep -v '^#' $n/$f | awk '{print $2,$3}' > b ;;
+      *)
+        cp $f a
+        cp $n/$f b ;;
+      esac
+      if test -s b && cmp -s a b ; then echo "$n $f IDENTICAL" ; else echo "$n $f DIFFERENT" ; fi
+    done
+  done > restart_check
+}

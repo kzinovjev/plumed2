@@ -17,6 +17,9 @@
 #include "bias/Bias.h"
 #include "core/ActionAtomistic.h"
 #include "core/ActionRegister.h"
+#include "core/Checkpointing.h"
+#include "core/PlumedMain.h"
+#include "tools/Checkpoint.h"
 #include "tools/Communicator.h"
 #include "tools/File.h"
 #include "tools/FileTools.h"
@@ -124,8 +127,9 @@ their replicas. Bias evaluations for an exchange leave the string unchanged.
 
 ## Output and convergence
 
-Outputs go to `DIR` or the current directory. `GUESS_FILE` is
-relative to the working directory and ignores `DIR`. Production step `STEP` starts at 1, while 0 is the
+Outputs go to `DIR` or the current directory. `GUESS_FILE` and `STATE_RFILE`
+are relative to the working directory and ignore `DIR` (e.g.
+`STATE_RFILE=out/1000.ck`). Production step `STEP` starts at 1, while 0 is the
 initial string. Each replica appends its CVs to `NODE.dat` (numbered from 1)
 every production step, also with `FIXED_STRING`.
 
@@ -140,7 +144,20 @@ updated every `WSTRIDE` steps:
   string.
 
 Convergence appears when recent distances stay small while the distance from
-`0.string`, node positions, and force constants plateau.
+`0.string`, node positions, and force constants plateau. Every `STATE_WSTRIDE`
+steps, also with `FIXED_STRING`, `STEP.ck` saves the full state.
+
+## Restart
+
+With [RESTART](RESTART.md) and `STATE_RFILE=STEP.ck`, execution resumes at
+production step `STEP+1` regardless of the MD step, so starting coordinates
+must match `STEP.ck`. Existing `STEP.string` files are read back so
+`convergence.dat` keeps its history. Since `.dat` files are appended, restart
+from the latest `.ck` file.
+
+With [CHECKPOINT](CHECKPOINT.md), the full state is stored, also during
+preparation. On restart, output files are truncated to the checkpoint step and
+`STATE_RFILE` is ignored.
 
 ## Examples
 
@@ -152,6 +169,16 @@ d1: DISTANCE ATOMS=1,2
 d2: DISTANCE ATOMS=3,4
 asm: ASM ARG=d1,d2 ATOMS=1-4 WSTRIDE=500 TEMP=300
 PRINT ARG=asm.bias,asm.force2 FILE=colvar STRIDE=10
+```
+
+Restart that run from production step 1000:
+
+```plumed
+#SETTINGS NREPLICAS=4
+RESTART
+d1: DISTANCE ATOMS=1,2
+d2: DISTANCE ATOMS=3,4
+asm: ASM ARG=d1,d2 ATOMS=1-4 WSTRIDE=500 TEMP=300 STATE_RFILE=1000.ck
 ```
 
 Read a three-point string and interpolate it onto four replicas:
@@ -198,7 +225,7 @@ class ASM :
 // running averages of the distance from the target position along the string
     double mean_offset=0.0;
     double mean_offset2=0.0;
-/// All the data of a node: f(name, pointer to the data, number of elements)
+/// The whole state of a node: f(name, pointer to the data, number of elements)
     template<class F> void forEachField(F f);
   };
 
@@ -225,10 +252,13 @@ class ASM :
   long long start_step=0;
   long long pace;
   long long wstride;
+  long long state_wstride;
 // production step first_local corresponds to step engine_start of the MD code
   long long first_local=0;
   long long engine_start=-1;
   bool initialized=false;
+  bool resumed=false;          // the state was read from a file
+  std::string state_rfile;
 
   Path guess;
   std::map<AtomNumber,double> inverse_mass;
@@ -263,7 +293,10 @@ class ASM :
   void openFile(OFile& file,const std::string& name);
   void writeString(long long step);
   void writeParameters();
+  void readHistory(long long last);
   void writeConvergence();
+  void writeState(long long step);
+  void readState();
 public:
   static void registerKeywords(Keywords& keys);
   explicit ASM(const ActionOptions&);
@@ -286,6 +319,11 @@ public:
     ActionAtomistic::unlockRequests();
     ActionWithArguments::unlockRequests();
   }
+  bool hasCheckpointState() const override {
+    return true;
+  }
+  void writeCheckpoint(CheckpointWriter&) override;
+  void readCheckpoint(CheckpointReader&) override;
 };
 
 PLUMED_REGISTER_ACTION(ASM,"ASM")
@@ -423,6 +461,8 @@ void ASM::registerKeywords(Keywords& keys) {
   keys.add("optional","TEMP","the system temperature, needed only if the MD code does not pass it to PLUMED");
   keys.add("optional","DIR","the existing directory where output files are written, by default the current one");
   keys.add("compulsory","WSTRIDE","100","the number of production steps between outputs of the string and diagnostics");
+  keys.add("optional","STATE_WSTRIDE","the number of production steps between two files with the state needed to restart, by default WSTRIDE");
+  keys.add("optional","STATE_RFILE","the file with the state to restart from, used with RESTART");
   keys.add("optional","GUESS_FILE","the plain-text file containing the initial string, by default made of the initial CVs of the replicas");
   keys.add("optional","PREPARATION_STEPS","the number of steps over which the restraint ramps linearly from zero to full strength, by default those in 1 ps");
   keys.add("optional","START_STEP","the production step at which the string starts to evolve, by default the first one");
@@ -437,6 +477,7 @@ void ASM::registerKeywords(Keywords& keys) {
   keys.addFlag("FIXED_STRING",false,"keep the string, metric tensors, and force constants fixed while retaining the node restraints");
   keys.addFlag("FREE_ENDS",false,"allow the first and last nodes to move orthogonally to the string");
   keys.addFlag("NO_RESCALE_FORCES",false,"do not rescale the force constants inversely with the squared length of the string");
+  keys.use("RESTART");
   keys.addOutputComponent("force2","default","scalar","the instantaneous value of the squared force due to this bias potential");
   keys.addDOI("10.1021/acs.jpca.7b10842");
 }
@@ -466,6 +507,7 @@ ASM::ASM(const ActionOptions& ao):
   if(!dir.empty() && dir.back()!='/') {
     dir+='/';
   }
+  parse("STATE_RFILE",state_rfile);
   std::string guess_file;
   parse("GUESS_FILE",guess_file);
 
@@ -482,11 +524,13 @@ ASM::ASM(const ActionOptions& ao):
   parse("START_STEP",start_step);
   parse("PACE",pace);
   parse("WSTRIDE",wstride);
+  state_wstride=wstride;
+  parse("STATE_WSTRIDE",state_wstride);
   if(preparation_steps<0 || start_step<0) {
     error("PREPARATION_STEPS and START_STEP should not be negative");
   }
-  if(pace<=0 || wstride<=0) {
-    error("PACE and WSTRIDE should be positive");
+  if(pace<=0 || wstride<=0 || state_wstride<=0) {
+    error("PACE, WSTRIDE and STATE_WSTRIDE should be positive");
   }
 
   gamma=2000.0/ps;
@@ -531,6 +575,13 @@ ASM::ASM(const ActionOptions& ao):
   if(!guess_file.empty()) {
     readGuess(guess_file);
   }
+  const bool from_checkpoint=getRestart() && plumed.checkpointing.isRestartingFromCheckpoint();
+  if(getRestart() && !from_checkpoint && state_rfile.empty()) {
+    error("STATE_RFILE is needed to restart without CHECKPOINT");
+  }
+  if(!getRestart() && !state_rfile.empty() && !plumed.parseOnlyMode()) {   // the manual only parses its examples
+    error("STATE_RFILE is read only with RESTART");
+  }
 
   addComponent("force2");
   componentIsNotPeriodic("force2");
@@ -549,7 +600,7 @@ ASM::ASM(const ActionOptions& ao):
   requestAtoms(atoms,false);
 
   log.printf("  string with %u nodes in the space of %u CVs, this replica owns node %u\n",nnodes,ncv,node+1);
-  log.printf("  output in %s every %lld steps\n",dir.empty() ? "the current directory" : dir.c_str(),wstride);
+  log.printf("  output in %s every %lld steps, state saved every %lld steps\n",dir.empty() ? "the current directory" : dir.c_str(),wstride,state_wstride);
   log.printf("  %lld preparation steps\n",preparation_steps);
   if(!fixed_string) {
     log.printf("  the string moves every %lld steps, starting from production step %lld\n",pace,start_step);
@@ -565,6 +616,10 @@ ASM::ASM(const ActionOptions& ao):
   const double friction_units=inertia/(units.getEnergy()*units.getTime()*units.getTime());
   gamma*=friction_units;
   position_gamma*=friction_units;
+
+  if(getRestart() && !from_checkpoint) {
+    readState();
+  }
 
   openFile(cv_file,std::to_string(node+1)+".dat");
   if(node==0) {
@@ -609,6 +664,12 @@ void ASM::initialize() {
   }
   if(engine_start<0) {
     engine_start=std::max(0LL,getStep());
+  }
+  if(resumed) {
+    if(node==0) {
+      readHistory(std::max(0LL,localStep()-1));   // 0.string is written before the preparation
+    }
+    return;
   }
 
   first_local=1-preparation_steps;
@@ -938,12 +999,18 @@ void ASM::update() {
   }
 
   const bool output=!fixed_string && step%wstride==0;
-  if(output) {
+  const bool save=step%state_wstride==0;
+  if(output || save) {
     gatherNodes();
-    if(node==0) {
+  }
+  if(node==0) {
+    if(output) {
       writeString(step);
       writeParameters();
       writeConvergence();
+    }
+    if(save) {
+      writeState(step);
     }
   }
 }
@@ -979,6 +1046,23 @@ void ASM::writeParameters() {
   kappa_file.flush();
 }
 
+/// After a restart the previous strings are read again from their files
+void ASM::readHistory(long long last) {
+  for(long long step=0; step<=last; step+=wstride) {
+    unique_FILE in(fopenUTF8(dir+std::to_string(step)+".string","r"));
+    bool complete=(in!=nullptr);
+    Path path(nnodes,std::vector<double>(ncv));
+    for(auto& point : path) {
+      for(auto& x : point) {
+        complete=complete && readNumber(in.get(),x);
+      }
+    }
+    if(complete) {
+      history.emplace_back(step,path);
+    }
+  }
+}
+
 void ASM::writeConvergence() {
   convergence_file.rewind();
   for(const auto& previous : history) {
@@ -989,6 +1073,112 @@ void ASM::writeConvergence() {
     convergence_file.printf("%8lld%15.5f\n",previous.first,distance/nnodes);
   }
   convergence_file.flush();
+}
+
+/// Text file with a header and, for each quantity, its name followed by one line per node
+void ASM::writeState(long long step) {
+  OFile file;
+  file.enforceBackup();
+  openFile(file,std::to_string(step)+".ck");
+  file.printf("# ASM checkpoint\nversion 5\nlocal_step %lld\nnnodes %u\nncv %u\nK_d %.17g\nstring_length %.17g\n",step,nnodes,ncv,kappa_d,string_length);
+  nodes[0].forEachField([&](const std::string& name,const double*,std::size_t) {
+    file<<name<<"\n";
+    for(auto& n : nodes) {
+      n.forEachField([&](const std::string& field,const double* data,std::size_t size) {
+        if(field==name) {
+          for(std::size_t i=0; i<size; ++i) {
+            file.printf(" %.17g",data[i]);
+          }
+          file.printf("\n");
+        }
+      });
+    }
+  });
+}
+
+void ASM::readState() {
+  unique_FILE in(fopenUTF8(state_rfile,"r"));
+  if(!in) {
+    error("cannot open STATE_RFILE "+state_rfile);
+  }
+  int version=0;
+  if(std::fscanf(in.get(),"# ASM checkpoint version %d",&version)!=1) {
+    error("STATE_RFILE "+state_rfile+" was not written by ASM");
+  }
+  if(version!=5) {
+    error("STATE_RFILE "+state_rfile+" was written by another version of ASM and cannot be used");
+  }
+  unsigned file_nodes=0, file_ncv=0;
+  long long step=0;
+  if(std::fscanf(in.get()," local_step %lld nnodes %u ncv %u K_d %lg string_length %lg",&step,&file_nodes,&file_ncv,&kappa_d,&string_length)!=5) {
+    error("STATE_RFILE "+state_rfile+" is not complete");
+  }
+  if(file_nodes!=nnodes || file_ncv!=ncv) {
+    error("STATE_RFILE "+state_rfile+" has "+std::to_string(file_nodes)+" nodes and "+std::to_string(file_ncv)+" CVs");
+  }
+  nodes[0].forEachField([&](const std::string& name,const double*,std::size_t) {
+    char word[32]="";
+    if(std::fscanf(in.get(),"%31s",word)!=1 || name!=word) {
+      error("STATE_RFILE "+state_rfile+" is not valid: "+name+" not found");
+    }
+    for(auto& n : nodes) {
+      n.forEachField([&](const std::string& field,double* data,std::size_t size) {
+        for(std::size_t i=0; field==name && i<size; ++i) {
+          if(!readNumber(in.get(),data[i])) {
+            error("STATE_RFILE "+state_rfile+" is not complete");
+          }
+        }
+      });
+    }
+  });
+  for(unsigned i=0; i<nnodes; ++i) {
+    updateInverseMetric(i);
+  }
+  first_local=step+1;
+  resumed=true;
+  log.printf("  state after production step %lld read from %s\n",step,state_rfile.c_str());
+}
+
+void ASM::writeCheckpoint(CheckpointWriter& w) {
+  w.write("initialized",initialized);
+  if(!initialized) {
+    return;
+  }
+  w.write("first_local",first_local);
+  w.write("engine_start",engine_start);
+  w.write("K_d",kappa_d);
+  w.write("string_length",string_length);
+  for(unsigned i=0; i<nnodes; ++i) {
+    w.beginSection("node"+std::to_string(i));
+    nodes[i].forEachField([&w](const char* name,const double* data,std::size_t n) {
+      w.write(name,std::vector<double>(data,data+n));
+    });
+    w.endSection();
+  }
+}
+
+void ASM::readCheckpoint(CheckpointReader& r) {
+  if(!r.get<int>("initialized")) {
+    return;
+  }
+  r.read("first_local",first_local);
+  r.read("engine_start",engine_start);
+  r.read("K_d",kappa_d);
+  r.read("string_length",string_length);
+  for(unsigned i=0; i<nnodes; ++i) {
+    r.beginSection("node"+std::to_string(i));
+    nodes[i].forEachField([&](const char* name,double* data,std::size_t n) {
+      std::vector<double> stored;
+      r.read(name,stored);
+      if(stored.size()!=n) {
+        error("the checkpoint was written with a different number of CVs");
+      }
+      std::copy(stored.begin(),stored.end(),data);
+    });
+    r.endSection();
+    updateInverseMetric(i);
+  }
+  resumed=true;
 }
 
 }

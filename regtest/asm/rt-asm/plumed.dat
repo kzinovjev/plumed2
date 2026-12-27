@@ -1,5 +1,5 @@
 # six nodes: spline tangents, motion of the nodes and of their positions, adaptation of the force constants
 r: DISTANCE ATOMS=3,4
 p: TORSION ATOMS=1,2,3,4
-asm: ASM ARG=r,p ATOMS=1-4 TEMP=300 PREPARATION_STEPS=20 WSTRIDE=100 GAMMA=20 POSITION_GAMMA=2000
+asm: ASM ARG=r,p ATOMS=1-4 TEMP=300 PREPARATION_STEPS=20 WSTRIDE=100 STATE_WSTRIDE=400 GAMMA=20 POSITION_GAMMA=2000
 PRINT ARG=asm.bias,asm.force2 FILE=colvar FMT=%10.3f STRIDE=10

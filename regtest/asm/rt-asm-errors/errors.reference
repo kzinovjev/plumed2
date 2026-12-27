@@ -9,3 +9,5 @@
 9 rejected: should be positive
 10 rejected: missing/
 11 rejected: should have 2 points with 2 CVs
+12 rejected: STATE_RFILE is needed
+13 rejected: STATE_RFILE is read only with RESTART
