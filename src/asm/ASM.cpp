@@ -18,6 +18,7 @@
 #include "core/ActionAtomistic.h"
 #include "core/ActionRegister.h"
 #include "tools/Communicator.h"
+#include "tools/File.h"
 #include "tools/Matrix.h"
 #include "tools/Units.h"
 
@@ -79,7 +80,7 @@ allowing different CVs to be combined.
 
 The initial string comes from the replicas' first-step CVs.
 
-The production steps start after `PREPARATION_STEPS`. From production step `START_STEP`, each replica accumulates:
+From production step `START_STEP`, each replica accumulates:
 
 $$
 \begin{aligned}
@@ -115,6 +116,25 @@ All $N$ replicas must have the same `ASM` input, and each keeps its node. The
 MD code handles replica exchange by swapping coordinates while biases stay on
 their replicas. Bias evaluations for an exchange leave the string unchanged.
 
+## Output and convergence
+
+Outputs go to `DIR` or the current directory. Production step `STEP` starts at 1, while 0 is the
+initial string. Each replica appends its CVs to `NODE.dat` (numbered from 1)
+every production step, also with `FIXED_STRING`.
+
+At startup, `0.string` and the first line of `node_positions.dat` and
+`force_constants.dat` are written. Unless `FIXED_STRING` is set, four files are
+updated every `WSTRIDE` steps:
+
+- `STEP.string`: unwrapped node coordinates, one per line.
+- `node_positions.dat`: normalized positions $p_i/L$.
+- `force_constants.dat`: force constants $K_{l,i}$.
+- `convergence.dat`: prior output steps and mean metric distance to the current
+  string.
+
+Convergence appears when recent distances stay small while the distance from
+`0.string`, node positions, and force constants plateau.
+
 ## Examples
 
 Run four replicas in two distances from their initial structures:
@@ -123,7 +143,7 @@ Run four replicas in two distances from their initial structures:
 #SETTINGS NREPLICAS=4
 d1: DISTANCE ATOMS=1,2
 d2: DISTANCE ATOMS=3,4
-asm: ASM ARG=d1,d2 ATOMS=1-4 TEMP=300
+asm: ASM ARG=d1,d2 ATOMS=1-4 WSTRIDE=500 TEMP=300
 PRINT ARG=asm.bias,asm.force2 FILE=colvar STRIDE=10
 ```
 
@@ -188,12 +208,21 @@ class ASM :
   long long preparation_steps;
   long long start_step=0;
   long long pace;
+  long long wstride;
 // production step first_local corresponds to step engine_start of the MD code
   long long first_local=0;
   long long engine_start=-1;
   bool initialized=false;
 
   std::map<AtomNumber,double> inverse_mass;
+
+  std::string dir;
+  OFile cv_file;
+  OFile positions_file;
+  OFile kappa_file;
+  OFile convergence_file;
+// strings already written, for convergence.dat (only on the replica with the first node)
+  std::vector<std::pair<long long,Path>> history;
 
   Value* value_force2=nullptr;
 
@@ -213,6 +242,10 @@ class ASM :
   void accumulate(long long step);
   void moveString();
 
+  void openFile(OFile& file,const std::string& name);
+  void writeString(long long step);
+  void writeParameters();
+  void writeConvergence();
 public:
   static void registerKeywords(Keywords& keys);
   explicit ASM(const ActionOptions&);
@@ -365,6 +398,8 @@ void ASM::registerKeywords(Keywords& keys) {
   ActionAtomistic::registerKeywords(keys);
   keys.add("atoms","ATOMS","the atoms on which the CVs depend, whose masses enter the metric tensor, by default all the atoms of the MD code");
   keys.add("optional","TEMP","the system temperature, needed only if the MD code does not pass it to PLUMED");
+  keys.add("optional","DIR","the existing directory where output files are written, by default the current one");
+  keys.add("compulsory","WSTRIDE","100","the number of production steps between outputs of the string and diagnostics");
   keys.add("optional","PREPARATION_STEPS","the number of steps over which the restraint ramps linearly from zero to full strength, by default those in 1 ps");
   keys.add("optional","START_STEP","the production step at which the string starts to evolve, by default the first one");
   keys.add("compulsory","PACE","1","the number of production steps between string updates. Drifts are averaged over PACE steps and integrated over one time step");
@@ -403,6 +438,11 @@ ASM::ASM(const ActionOptions& ao):
     interpretAtomList(all,atoms);
   }
 
+  parse("DIR",dir);
+  if(!dir.empty() && dir.back()!='/') {
+    dir+='/';
+  }
+
   // the defaults are given in ps, kJ/mol, nm and Da
   const Units& units=getUnits();
   const double inertia=units.getMass()*units.getLength()*units.getLength();
@@ -415,11 +455,12 @@ ASM::ASM(const ActionOptions& ao):
   parse("PREPARATION_STEPS",preparation_steps);
   parse("START_STEP",start_step);
   parse("PACE",pace);
+  parse("WSTRIDE",wstride);
   if(preparation_steps<0 || start_step<0) {
     error("PREPARATION_STEPS and START_STEP should not be negative");
   }
-  if(pace<=0) {
-    error("PACE should be positive");
+  if(pace<=0 || wstride<=0) {
+    error("PACE and WSTRIDE should be positive");
   }
 
   gamma=2000.0/ps;
@@ -478,6 +519,7 @@ ASM::ASM(const ActionOptions& ao):
   requestAtoms(atoms,false);
 
   log.printf("  string with %u nodes in the space of %u CVs, this replica owns node %u\n",nnodes,ncv,node+1);
+  log.printf("  output in %s every %lld steps\n",dir.empty() ? "the current directory" : dir.c_str(),wstride);
   log.printf("  %lld preparation steps\n",preparation_steps);
   if(!fixed_string) {
     log.printf("  the string moves every %lld steps, starting from production step %lld\n",pace,start_step);
@@ -493,6 +535,13 @@ ASM::ASM(const ActionOptions& ao):
   const double friction_units=inertia/(units.getEnergy()*units.getTime()*units.getTime());
   gamma*=friction_units;
   position_gamma*=friction_units;
+
+  openFile(cv_file,std::to_string(node+1)+".dat");
+  if(node==0) {
+    openFile(positions_file,"node_positions.dat");
+    openFile(kappa_file,"force_constants.dat");
+    openFile(convergence_file,"convergence.dat");
+  }
 }
 
 /// Production step, 1 for the first one. It is zero or negative during the preparation.
@@ -538,6 +587,11 @@ void ASM::initialize() {
     nodes[i].kappa=kappa_l;
   }
   updateRestraint();
+
+  if(node==0) {
+    writeString(0);
+    writeParameters();
+  }
 }
 
 void ASM::sampleMetric(Matrix<double>& metric) {
@@ -802,12 +856,70 @@ void ASM::update() {
     return;
   }
 
+  for(unsigned k=0; k<ncv; ++k) {
+    cv_file.printf("%15.5e",getArgument(k));
+  }
+  cv_file.printf("\n");
+
   if(!fixed_string && step>=start_step) {
     accumulate(step);
     if(step%pace==0) {
       moveString();
     }
   }
+
+  const bool output=!fixed_string && step%wstride==0;
+  if(output) {
+    gatherNodes();
+    if(node==0) {
+      writeString(step);
+      writeParameters();
+      writeConvergence();
+    }
+  }
+}
+
+void ASM::openFile(OFile& file,const std::string& name) {
+  file.link(*this);
+  file.enforceSuffix("");   // the names are already different for each replica
+  file.open(dir+name);
+}
+
+void ASM::writeString(long long step) {
+  const Path path=continuousString();
+  OFile file;
+  file.enforceBackup();
+  openFile(file,std::to_string(step)+".string");
+  for(const auto& point : path) {
+    for(const auto x : point) {
+      file.printf("%15.5e",x);
+    }
+    file.printf("\n");
+  }
+  history.emplace_back(step,path);
+}
+
+void ASM::writeParameters() {
+  for(const auto& n : nodes) {
+    positions_file.printf("%15.5f",n.position/nodes.back().position);
+    kappa_file.printf("%15.5f",n.kappa);
+  }
+  positions_file.printf("\n");
+  positions_file.flush();
+  kappa_file.printf("\n");
+  kappa_file.flush();
+}
+
+void ASM::writeConvergence() {
+  convergence_file.rewind();
+  for(const auto& previous : history) {
+    double distance=0.0;
+    for(unsigned i=0; i<nnodes; ++i) {
+      distance+=metricNorm(delta(previous.second[i],nodes[i].cv),nodes[i].inverse_metric);
+    }
+    convergence_file.printf("%8lld%15.5f\n",previous.first,distance/nnodes);
+  }
+  convergence_file.flush();
 }
 
 }

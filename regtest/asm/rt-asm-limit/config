@@ -1,0 +1,12 @@
+type=driver
+plumed_modules=asm
+mpiprocs=4
+arg="--multi 4 --plumed plumed.dat --ixyz traj.xyz --length-units A --mc chain.mc --timestep 0.001"
+extra_files="../trajectories/chain.awk ../trajectories/chain.mc"
+
+function plumed_regtest_before() {
+  # close to the nodes, then far from them
+  for i in 0 1 2 3 ; do
+    { awk -v i=$i -v nnodes=4 -v nframes=250 -f chain.awk ; awk -v i=$i.6 -v nnodes=4 -v first=250 -v nframes=400 -f chain.awk ; } > traj.$i.xyz
+  done
+}

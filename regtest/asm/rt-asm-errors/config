@@ -32,5 +32,7 @@ function plumed_regtest_after() {
 6|traj|ASM ARG=r,p ATOMS=1-4 TEMP=300 FORCE_CONSTANT_D=-1|FORCE_CONSTANT_D should not be negative
 7|traj|ASM ARG=r,p ATOMS=1-4 TEMP=300 PREPARATION_STEPS=-1|should not be negative
 8|traj|ASM ARG=r,p ATOMS=1-4 TEMP=300 FORCE_GAMMA=2000|FORCE_GAMMA
+9|traj|ASM ARG=r,p ATOMS=1-4 TEMP=300 WSTRIDE=0|should be positive
+10|traj|ASM ARG=r,p ATOMS=1-4 TEMP=300 DIR=missing|missing/
 EOT
 }

@@ -1,0 +1,4 @@
+# the force constants reach zero, stay there while the replicas are close to their nodes and then increase again
+r: DISTANCE ATOMS=3,4
+p: TORSION ATOMS=1,2,3,4
+asm: ASM ARG=r,p ATOMS=1-4 TEMP=300 PREPARATION_STEPS=0 WSTRIDE=50 FORCE_TAU=0.05

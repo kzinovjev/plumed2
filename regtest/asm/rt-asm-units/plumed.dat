@@ -1,0 +1,5 @@
+# the default parameters should not depend on the units
+r: DISTANCE ATOMS=3,4
+p: TORSION ATOMS=1,2,3,4
+asm: ASM ARG=r,p ATOMS=1-4 TEMP=300 PREPARATION_STEPS=10 WSTRIDE=100 DIR=nm
+PRINT ARG=asm.bias FILE=colvar FMT=%.10g

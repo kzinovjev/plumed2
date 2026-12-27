@@ -6,3 +6,5 @@
 6 rejected: FORCE_CONSTANT_D should not be negative
 7 rejected: should not be negative
 8 rejected: FORCE_GAMMA
+9 rejected: should be positive
+10 rejected: missing/

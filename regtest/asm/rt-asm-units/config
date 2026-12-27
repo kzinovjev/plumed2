@@ -1,0 +1,22 @@
+type=driver
+plumed_modules=asm
+mpiprocs=4
+common="--multi 4 --length-units A --mc chain.mc --timestep 0.001 --ixyz traj.xyz"
+arg="$common --plumed plumed.dat"
+extra_files="../trajectories/chain.awk ../trajectories/chain.mc"
+
+function plumed_regtest_before() {
+  mkdir nm A
+  for i in $(seq 0 $((4-1))) ; do awk -v i=$i -v nnodes=4 -v nframes=400 -f chain.awk > traj.$i.xyz ; done
+}
+
+function plumed_regtest_after() {
+  { echo UNITS LENGTH=A ENERGY=kcal/mol TIME=fs MASS=2 ; sed 's/colvar/other/;s/DIR=nm/DIR=A/' plumed.dat ; } > other.dat
+  $mpi $plumed driver $common --plumed other.dat > other_out 2> other_err
+  # largest relative difference between the energies in kJ/mol
+  for i in 0 1 2 3 ; do
+    grep -v '^#' colvar.$i > a
+    grep -v '^#' other.$i | paste a - |
+      awk -v i=$i '{d=$2-4.184*$4; if(d<0) d=-d; if(d>m) m=d; if($2>e) e=$2} END{if(NR==400 && e>1 && m<1e-4*e) print i,"SAME"; else print i,"DIFFERENT",NR,m,e}'
+  done > units_check
+}
