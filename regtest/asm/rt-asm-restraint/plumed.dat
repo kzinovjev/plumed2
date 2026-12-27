@@ -1,5 +1,5 @@
 # restraint on the initial nodes, switched on in ten steps
 r: DISTANCE ATOMS=3,4
 p: TORSION ATOMS=1,2,3,4
-asm: ASM ARG=r,p ATOMS=1-4 TEMP=300 PREPARATION_STEPS=10
+asm: ASM ARG=r,p ATOMS=1-4 TEMP=300 PREPARATION_STEPS=10 FIXED_STRING
 PRINT ARG=asm.bias,asm.force2 FILE=colvar FMT=%10.3f

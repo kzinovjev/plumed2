@@ -5,3 +5,4 @@
 5 rejected: FORCE_CONSTANT_L should be positive
 6 rejected: FORCE_CONSTANT_D should not be negative
 7 rejected: should not be negative
+8 rejected: FORCE_GAMMA

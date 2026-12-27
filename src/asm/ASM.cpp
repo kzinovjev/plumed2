@@ -33,7 +33,7 @@ namespace asm_module {
 
 //+PLUMEDOC BIAS ASM
 /*
-Restrain each replica to a node of a string in collective-variable space, for the adaptive string method.
+Optimize a minimum free-energy path in collective-variable space with the adaptive string method.
 
 The path between two states is discretized into $N \ge 2$ nodes
 $\{\mathbf{z}_i\}_{i=0}^{N-1}$ in the space of scalar CVs
@@ -52,8 +52,8 @@ V_i(\mathbf{r}) = \frac{\eta(t)}{2}\,
 $$
 
 accounting for periodicity, while $\eta(t)$ ramps from 0 to 1 over
-`PREPARATION_STEPS`. The stiffness matrix combines $K_{l,i}$
-(`FORCE_CONSTANT_L`) along the unit tangent $\mathbf{n}_i$ with the orthogonal
+`PREPARATION_STEPS`. The stiffness matrix combines $K_{l,i}$ (initially
+`FORCE_CONSTANT_L`) along the unit tangent $\mathbf{n}_i$ with the orthogonal
 constant $K_d$ (`FORCE_CONSTANT_D`), where
 $\mathbf{n}_i^\top\mathbf{M}_i^{-1}\mathbf{n}_i = 1$:
 
@@ -71,9 +71,43 @@ M_{jk}(\mathbf{r}) = \sum_a \frac{1}{m_a}\,
 \frac{\partial \xi_k}{\partial \mathbf{r}_a},
 $$
 
-is calculated at the first step. The nodes are the CVs of the replicas at that step.
+is updated every step by an exponential moving average with weight `MAV_DAMP`.
 Distances use $\mathbf{M}^{-1}$ in units of $\text{length}\cdot\sqrt{\text{mass}}$,
 allowing different CVs to be combined.
+
+## String evolution
+
+The initial string comes from the replicas' first-step CVs.
+
+The production steps start after `PREPARATION_STEPS`. From production step `START_STEP`, each replica accumulates:
+
+$$
+\begin{aligned}
+\delta\mathbf{z} &= K_d\,(\Delta\boldsymbol{\xi} - t\,\mathbf{n}_i), \qquad
+t = \Delta\boldsymbol{\xi}^\top \mathbf{M}_i^{-1}\mathbf{n}_i, \\
+\delta p &= K_{l,i}\,x, \qquad x = p_i^0 - p_i - t, \\
+\delta K &= \frac{k_B T}{(\Delta/2)^2} - \frac{k_B T}{\langle x^2\rangle}
+            + \kappa\,\langle x\rangle^2,
+\end{aligned}
+$$
+
+where $p_i$ is the node position along the string of length $L$,
+$\Delta = L/(N-1)$, $p_i^0 = i\Delta$, and $\kappa$ is `FORCE_KAPPA`. Every
+`PACE` steps, averaged drifts are integrated over one time step via
+$\dot{\mathbf{z}}=\delta\mathbf{z}/\gamma$ (`GAMMA`),
+$\dot{p}=\delta p/\gamma_p$ (`POSITION_GAMMA`), and $\dot{K}_l=\delta K/\tau$
+(`FORCE_TAU`). The ends stay fixed unless `FREE_ENDS` is set, and $K_{l,i}$
+rescales by $(L_{\text{old}}/L_{\text{new}})^2$ unless `NO_RESCALE_FORCES` is
+set. Interior nodes are then reparameterized, and tangents use a least-squares
+cubic spline for $N \ge 4$ or finite differences for $N < 4$.
+
+Three properties guide parameter choice. Increasing `PACE` slows evolution by
+the same factor relative to `PACE=1`. The metric memory (`1/MAV_DAMP`
+steps) and the 100-step memory of $\langle x\rangle$ and $\langle x^2\rangle$
+(after which $\delta K$ starts) count MD steps, not physical time. $K_{l,i}$ is
+not allowed below zero, where it would push the replica away from its node. At
+zero the replica moves freely along the string until $\delta K$ becomes
+positive. If this happens often, increase `FORCE_TAU` or the number of nodes.
 
 ## Replicas
 
@@ -116,11 +150,18 @@ class ASM :
   struct Node {
     std::vector<double> cv;
     std::vector<double> tangent;
-    Matrix<double> metric;          // M
+    Matrix<double> metric;          // running average of M
     Matrix<double> inverse_metric;  // always the inverse of metric
     Matrix<double> stiffness;       // B
     double position=0.0;            // along the string
     double kappa=0.0;               // K_l
+// sums of the drifts since the last move of the string
+    std::vector<double> cv_drift;
+    double position_drift=0.0;
+    double kappa_drift=0.0;
+// running averages of the distance from the target position along the string
+    double mean_offset=0.0;
+    double mean_offset2=0.0;
 /// All the data of a node: f(name, pointer to the data, number of elements)
     template<class F> void forEachField(F f);
   };
@@ -128,14 +169,25 @@ class ASM :
   unsigned ncv;
   unsigned nnodes;
   unsigned node;
+  bool terminal;
   std::vector<Node> nodes;     // this replica changes only its own node, gatherNodes() updates the others
   double string_length=0.0;
 
   double kbt;
   double kappa_l=std::numeric_limits<double>::quiet_NaN();   // from input, NaN if not given
   double kappa_d=std::numeric_limits<double>::quiet_NaN();
+  double gamma;
+  double position_gamma;
+  double force_tau;
+  double force_kappa;
+  double metric_damping;
+  bool fixed_string;
+  bool free_ends;
+  bool no_rescale_forces;
 
   long long preparation_steps;
+  long long start_step=0;
+  long long pace;
 // production step first_local corresponds to step engine_start of the MD code
   long long first_local=0;
   long long engine_start=-1;
@@ -157,10 +209,15 @@ class ASM :
   std::vector<double> arcLengths(const Path& path) const;
   void normalizeTangent();
   void updateRestraint();
+  double limitedShift(double shift) const;
+  void accumulate(long long step);
+  void moveString();
+
 public:
   static void registerKeywords(Keywords& keys);
   explicit ASM(const ActionOptions&);
   void calculate() override;
+  void update() override;
   bool checkNeedsGradients() const override {
     return true;
   }
@@ -198,6 +255,21 @@ Matrix<double> weightedSum(double wa,const Matrix<double>& a,double wb,const Mat
     }
   }
   return sum;
+}
+
+/// Point of a polyline at distance s from its beginning
+std::vector<double> interpolate(const Path& path,const std::vector<double>& arc,double s) {
+  unsigned j=1;
+  while(j+1<path.size() && arc[j]<s) {
+    ++j;
+  }
+  const double segment=arc[j]-arc[j-1];
+  const double fraction=segment>0.0 ? (s-arc[j-1])/segment : 0.0;
+  std::vector<double> point(path[j]);
+  for(unsigned k=0; k<point.size(); ++k) {
+    point[k]=path[j-1][k]+(path[j][k]-path[j-1][k])*fraction;
+  }
+  return point;
 }
 
 /// Tangent at distance s along the path of the natural cubic spline with equal segments
@@ -281,6 +353,11 @@ void ASM::Node::forEachField(F f) {
   f("K_l",&kappa,1);
   f("n",tangent.data(),tangent.size());
   f("B",stiffness.getVector().data(),stiffness.getVector().size());
+  f("dz",cv_drift.data(),cv_drift.size());
+  f("dpos",&position_drift,1);
+  f("dK",&kappa_drift,1);
+  f("mean_dx",&mean_offset,1);
+  f("mean_sigma2",&mean_offset2,1);
 }
 
 void ASM::registerKeywords(Keywords& keys) {
@@ -289,8 +366,18 @@ void ASM::registerKeywords(Keywords& keys) {
   keys.add("atoms","ATOMS","the atoms on which the CVs depend, whose masses enter the metric tensor, by default all the atoms of the MD code");
   keys.add("optional","TEMP","the system temperature, needed only if the MD code does not pass it to PLUMED");
   keys.add("optional","PREPARATION_STEPS","the number of steps over which the restraint ramps linearly from zero to full strength, by default those in 1 ps");
+  keys.add("optional","START_STEP","the production step at which the string starts to evolve, by default the first one");
+  keys.add("compulsory","PACE","1","the number of production steps between string updates. Drifts are averaged over PACE steps and integrated over one time step");
   keys.add("optional","FORCE_CONSTANT_L","the initial force constant along the string, in energy/(mass*length^2), by default kBT divided by the square of half the initial spacing between consecutive nodes");
   keys.add("optional","FORCE_CONSTANT_D","the force constant orthogonal to the string, in energy/(mass*length^2), by default half the initial FORCE_CONSTANT_L. Setting it to 0 disables the orthogonal force and orthogonal node motion");
+  keys.add("optional","GAMMA","the friction of the nodes in CV space, in inverse time, by default 2000 inverse ps");
+  keys.add("optional","POSITION_GAMMA","the friction of the node positions along the string, in inverse time, by default 200000 inverse ps");
+  keys.add("optional","FORCE_TAU","the relaxation time of the force constants along the string, by default 5 ps");
+  keys.add("optional","FORCE_KAPPA","the coefficient that increases the force constant when a node lags from its target position, in energy/(mass*length^2)^2, by default 41840000 in PLUMED units, which is 1000 with kcal/mol and A");
+  keys.add("compulsory","MAV_DAMP","1e-3","the weight of each new sample in the exponential moving average of the metric tensor, between 0 and 1");
+  keys.addFlag("FIXED_STRING",false,"keep the string, metric tensors, and force constants fixed while retaining the node restraints");
+  keys.addFlag("FREE_ENDS",false,"allow the first and last nodes to move orthogonally to the string");
+  keys.addFlag("NO_RESCALE_FORCES",false,"do not rescale the force constants inversely with the squared length of the string");
   keys.addOutputComponent("force2","default","scalar","the instantaneous value of the squared force due to this bias potential");
   keys.addDOI("10.1021/acs.jpca.7b10842");
 }
@@ -300,7 +387,8 @@ ASM::ASM(const ActionOptions& ao):
   ActionAtomistic(ao),
   ncv(getNumberOfArguments()),
   nnodes(getNumberOfReplicas()),
-  node(getReplicaIndex()) {
+  node(getReplicaIndex()),
+  terminal(node==0 || node+1==nnodes) {
   if(nnodes<2) {
     error("at least 2 replicas are needed, one for each node of the string");
   }
@@ -315,16 +403,47 @@ ASM::ASM(const ActionOptions& ao):
     interpretAtomList(all,atoms);
   }
 
-  const double ps=1.0/getUnits().getTime();
+  // the defaults are given in ps, kJ/mol, nm and Da
+  const Units& units=getUnits();
+  const double inertia=units.getMass()*units.getLength()*units.getLength();
+  const double ps=1.0/units.getTime();
 
   if(!(getTimeStep()>0.0)) {
     error("the time step should be positive");
   }
   preparation_steps=std::llround(ps/getTimeStep());
   parse("PREPARATION_STEPS",preparation_steps);
-  if(preparation_steps<0) {
-    error("PREPARATION_STEPS should not be negative");
+  parse("START_STEP",start_step);
+  parse("PACE",pace);
+  if(preparation_steps<0 || start_step<0) {
+    error("PREPARATION_STEPS and START_STEP should not be negative");
   }
+  if(pace<=0) {
+    error("PACE should be positive");
+  }
+
+  gamma=2000.0/ps;
+  parse("GAMMA",gamma);
+  position_gamma=200000.0/ps;
+  parse("POSITION_GAMMA",position_gamma);
+  force_tau=5.0*ps;
+  parse("FORCE_TAU",force_tau);
+  force_kappa=4.184e7*inertia*inertia/units.getEnergy();
+  parse("FORCE_KAPPA",force_kappa);
+  parse("MAV_DAMP",metric_damping);
+  if(!(gamma>0.0 && position_gamma>0.0 && force_tau>0.0)) {
+    error("GAMMA, POSITION_GAMMA and FORCE_TAU should be positive");
+  }
+  if(!(force_kappa>=0.0)) {
+    error("FORCE_KAPPA should not be negative");
+  }
+  if(!(metric_damping>=0.0 && metric_damping<=1.0)) {
+    error("MAV_DAMP should be between 0 and 1");
+  }
+
+  parseFlag("FIXED_STRING",fixed_string);
+  parseFlag("FREE_ENDS",free_ends);
+  parseFlag("NO_RESCALE_FORCES",no_rescale_forces);
 
   parse("FORCE_CONSTANT_L",kappa_l);
   parse("FORCE_CONSTANT_D",kappa_d);
@@ -350,6 +469,7 @@ ASM::ASM(const ActionOptions& ao):
   for(auto& n : nodes) {
     n.cv.assign(ncv,0.0);
     n.tangent.assign(ncv,0.0);
+    n.cv_drift.assign(ncv,0.0);
     n.metric.resize(ncv,ncv);
     n.inverse_metric.resize(ncv,ncv);
     n.stiffness.resize(ncv,ncv);
@@ -359,7 +479,20 @@ ASM::ASM(const ActionOptions& ao):
 
   log.printf("  string with %u nodes in the space of %u CVs, this replica owns node %u\n",nnodes,ncv,node+1);
   log.printf("  %lld preparation steps\n",preparation_steps);
+  if(!fixed_string) {
+    log.printf("  the string moves every %lld steps, starting from production step %lld\n",pace,start_step);
+    log.printf("  frictions of the nodes %g and of their positions %g, relaxation time of the force constants %g\n",gamma,position_gamma,force_tau);
+    log.printf("  force kappa %g, metric damping %g, ends %s, force constants %s with the length of the string\n",force_kappa,metric_damping,
+               free_ends ? "free" : "fixed",no_rescale_forces ? "not rescaled" : "rescaled");
+  } else {
+    log.printf("  the string does not move\n");
+  }
   log<<"  Bibliography "<<cite("Zinovjev and Tunon, J. Phys. Chem. A 121, 9764 (2017)")<<"\n";
+
+  // from inverse time to the units of the equations of motion, energy*time/(mass*length^2)
+  const double friction_units=inertia/(units.getEnergy()*units.getTime()*units.getTime());
+  gamma*=friction_units;
+  position_gamma*=friction_units;
 }
 
 /// Production step, 1 for the first one. It is zero or negative during the preparation.
@@ -548,6 +681,81 @@ void ASM::updateRestraint() {
   }
 }
 
+/// Reduce the shift of a node along the string so that it does not reach the next one
+double ASM::limitedShift(double shift) const {
+  const double gap=shift>0.0 ? nodes[node+1].position-nodes[node].position : nodes[node].position-nodes[node-1].position;
+  return gap>0.0 ? shift*std::exp(-4.0*shift*shift/(gap*gap)) : 0.0;
+}
+
+void ASM::accumulate(long long step) {
+  Node& own=nodes[node];
+  std::vector<double> d(ncv);
+  for(unsigned k=0; k<ncv; ++k) {
+    d[k]=difference(k,own.cv[k],getArgument(k));
+  }
+  std::vector<double> dual;
+  mult(own.inverse_metric,own.tangent,dual);
+  const double t=dotProduct(d,dual);
+  const double spacing=string_length/(nnodes-1);
+  const double offset=spacing*node-own.position-t;
+
+  const long long first=std::max(1LL,start_step);
+  if(step==first) {
+    own.mean_offset=0.0;
+    own.mean_offset2=offset*offset;
+  }
+  // memory of 100 steps, and as many steps before the averages are used
+  own.mean_offset=0.99*own.mean_offset+0.01*offset;
+  own.mean_offset2=0.99*own.mean_offset2+0.01*offset*offset;
+
+  for(unsigned k=0; k<ncv; ++k) {
+    own.cv_drift[k]+=kappa_d*(d[k]-own.tangent[k]*t);
+  }
+  own.position_drift+=own.kappa*offset;
+  if(step>=first+99 && own.mean_offset2>0.0) {
+    own.kappa_drift+=kbt/(0.25*spacing*spacing)-kbt/own.mean_offset2+force_kappa*own.mean_offset*own.mean_offset;
+  }
+}
+
+/// Collective over all the replicas
+void ASM::moveString() {
+  Node& own=nodes[node];
+  const double dt=getTimeStep()/pace;
+  if(free_ends || !terminal) {
+    for(unsigned k=0; k<ncv; ++k) {
+      own.cv[k]+=own.cv_drift[k]*dt/gamma;
+    }
+  }
+  if(!terminal) {
+    own.position+=limitedShift(own.position_drift*dt/position_gamma);
+  }
+  own.kappa=std::max(own.kappa+own.kappa_drift*dt/force_tau,0.0);
+  std::fill(own.cv_drift.begin(),own.cv_drift.end(),0.0);
+  own.position_drift=0.0;
+  own.kappa_drift=0.0;
+  gatherNodes();
+
+  const Path path=continuousString();
+  const std::vector<double> arc=arcLengths(path);
+  const double stretch=arc.back()/string_length;
+  string_length=arc.back();
+  const double scale=string_length/nodes.back().position;
+  for(unsigned i=0; i<nnodes; ++i) {
+    if(!no_rescale_forces) {
+      nodes[i].kappa/=stretch*stretch;
+    }
+    nodes[i].position*=scale;
+  }
+  if(!terminal) {
+    own.cv=interpolate(path,arc,own.position);
+  }
+  gatherNodes();
+  updateRestraint();
+  for(unsigned k=0; k<ncv; ++k) {
+    own.cv[k]=getPntrToArgument(k)->bringBackInPbc(own.cv[k]);
+  }
+}
+
 void ASM::calculate() {
   if(!initialized) {
     if(isCalculationOnly()) {
@@ -575,6 +783,31 @@ void ASM::calculate() {
   }
   setBias(ene);
   value_force2->set(force2);
+}
+
+void ASM::update() {
+  if(getStep()<engine_start) {
+    return;
+  }
+  const long long step=localStep();
+  if(!fixed_string) {
+    Matrix<double> sample;
+    sampleMetric(sample);
+    Matrix<double>& metric=nodes[node].metric;
+    metric=weightedSum(1.0-metric_damping,metric,metric_damping,sample);
+    updateInverseMetric(node);
+    normalizeTangent();
+  }
+  if(step<=0) {
+    return;
+  }
+
+  if(!fixed_string && step>=start_step) {
+    accumulate(step);
+    if(step%pace==0) {
+      moveString();
+    }
+  }
 }
 
 }
