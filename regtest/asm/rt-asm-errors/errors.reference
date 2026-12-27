@@ -11,3 +11,7 @@
 11 rejected: should have 2 points with 2 CVs
 12 rejected: STATE_RFILE is needed
 13 rejected: STATE_RFILE is read only with RESTART
+14 rejected: should be positive
+15 rejected: should have at least 2 points
+16 rejected: is not symmetric
+17 rejected: point 2 in REFERENCE file negative.dat is not positive definite

@@ -159,6 +159,12 @@ With [CHECKPOINT](CHECKPOINT.md), the full state is stored, also during
 preparation. On restart, output files are truncated to the checkpoint step and
 `STATE_RFILE` is ignored.
 
+## Free energy
+
+After convergence, compute the free-energy profile by umbrella sampling with
+[FUNCPATHASM](FUNCPATHASM.md) and [RESTRAINT](RESTRAINT.md), following the
+[FUNCPATHASM](FUNCPATHASM.md) procedure.
+
 ## Examples
 
 Run four replicas in two distances from their initial structures:

@@ -12,6 +12,10 @@ function plumed_regtest_before() {
   cp traj.0.xyz same.0.xyz
   cp traj.0.xyz same.1.xyz
   echo "2 0.1 2.0" > short.dat
+  echo "1 2 0.0" > lambda1.dat
+  { echo "2 2 1.0" ; echo "0 1" ; echo "0 0 1 1" ; echo "1 0.5 0 1" ; echo "1 0 0 1" ; } > asymmetric.dat
+  { echo "2 2 1.0" ; echo "0 1" ; echo "0 0 1 1" ; echo "1 0 0 1" ; echo "1 0 0 -1" ; } > negative.dat
+  echo "2 -1 1.0" > points.dat
 }
 
 function plumed_regtest_after() {
@@ -38,5 +42,9 @@ function plumed_regtest_after() {
 11|traj|ASM ARG=r,p ATOMS=1-4 TEMP=300 GUESS_FILE=short.dat|should have 2 points with 2 CVs
 12|traj|ASM ARG=r,p ATOMS=1-4 TEMP=300 RESTART=YES|STATE_RFILE is needed
 13|traj|ASM ARG=r,p ATOMS=1-4 TEMP=300 STATE_RFILE=100.ck|STATE_RFILE is read only with RESTART
+14|traj|FUNCPATHASM ARG=r REFERENCE=lambda1.dat|should be positive
+15|traj|FUNCPATHASM ARG=r,p REFERENCE=points.dat|should have at least 2 points
+16|traj|FUNCPATHASM ARG=r,p REFERENCE=asymmetric.dat|is not symmetric
+17|traj|FUNCPATHASM ARG=r,p REFERENCE=negative.dat|point 2 in REFERENCE file negative.dat is not positive definite
 EOT
 }
