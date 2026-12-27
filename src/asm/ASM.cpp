@@ -19,11 +19,13 @@
 #include "core/ActionRegister.h"
 #include "tools/Communicator.h"
 #include "tools/File.h"
+#include "tools/FileTools.h"
 #include "tools/Matrix.h"
 #include "tools/Units.h"
 
 #include <algorithm>
 #include <cmath>
+#include <cstdio>
 #include <limits>
 #include <map>
 #include <string>
@@ -78,7 +80,11 @@ allowing different CVs to be combined.
 
 ## String evolution
 
-The initial string comes from the replicas' first-step CVs.
+Without `GUESS_FILE`, the initial string comes from the replicas' first-step
+CVs. Otherwise, `GUESS_FILE` starts with the number of points, followed by the
+CV values of each point. Any number from 2 onward is allowed. If it differs
+from the number of replicas, the nodes are placed at equal distances along the
+line through the points.
 
 From production step `START_STEP`, each replica accumulates:
 
@@ -118,7 +124,8 @@ their replicas. Bias evaluations for an exchange leave the string unchanged.
 
 ## Output and convergence
 
-Outputs go to `DIR` or the current directory. Production step `STEP` starts at 1, while 0 is the
+Outputs go to `DIR` or the current directory. `GUESS_FILE` is
+relative to the working directory and ignores `DIR`. Production step `STEP` starts at 1, while 0 is the
 initial string. Each replica appends its CVs to `NODE.dat` (numbered from 1)
 every production step, also with `FIXED_STRING`.
 
@@ -145,6 +152,15 @@ d1: DISTANCE ATOMS=1,2
 d2: DISTANCE ATOMS=3,4
 asm: ASM ARG=d1,d2 ATOMS=1-4 WSTRIDE=500 TEMP=300
 PRINT ARG=asm.bias,asm.force2 FILE=colvar STRIDE=10
+```
+
+Read a three-point string and interpolate it onto four replicas:
+
+```plumed
+#SETTINGS NREPLICAS=4 INPUTFILES=extras/asm_guess.dat
+d1: DISTANCE ATOMS=1,2
+d2: DISTANCE ATOMS=3,4
+asm: ASM ARG=d1,d2 ATOMS=1-4 GUESS_FILE=extras/asm_guess.dat TEMP=300
 ```
 
 Define the signed distance of atom 1 from the plane of atoms 2, 3, and 4 using
@@ -214,6 +230,7 @@ class ASM :
   long long engine_start=-1;
   bool initialized=false;
 
+  Path guess;
   std::map<AtomNumber,double> inverse_mass;
 
   std::string dir;
@@ -228,6 +245,7 @@ class ASM :
 
   long long localStep() const;
   void initialize();
+  void readGuess(const std::string& name);
 
   void sampleMetric(Matrix<double>& metric);
   void updateInverseMetric(unsigned i);
@@ -376,6 +394,11 @@ std::vector<double> splineTangent(const Path& path,const std::vector<double>& ar
   return tangent;
 }
 
+/// Read a number from a text file
+bool readNumber(FILE* file,double& x) {
+  return std::fscanf(file,"%lg",&x)==1 && std::isfinite(x);
+}
+
 }
 
 template<class F>
@@ -400,6 +423,7 @@ void ASM::registerKeywords(Keywords& keys) {
   keys.add("optional","TEMP","the system temperature, needed only if the MD code does not pass it to PLUMED");
   keys.add("optional","DIR","the existing directory where output files are written, by default the current one");
   keys.add("compulsory","WSTRIDE","100","the number of production steps between outputs of the string and diagnostics");
+  keys.add("optional","GUESS_FILE","the plain-text file containing the initial string, by default made of the initial CVs of the replicas");
   keys.add("optional","PREPARATION_STEPS","the number of steps over which the restraint ramps linearly from zero to full strength, by default those in 1 ps");
   keys.add("optional","START_STEP","the production step at which the string starts to evolve, by default the first one");
   keys.add("compulsory","PACE","1","the number of production steps between string updates. Drifts are averaged over PACE steps and integrated over one time step");
@@ -442,6 +466,8 @@ ASM::ASM(const ActionOptions& ao):
   if(!dir.empty() && dir.back()!='/') {
     dir+='/';
   }
+  std::string guess_file;
+  parse("GUESS_FILE",guess_file);
 
   // the defaults are given in ps, kJ/mol, nm and Da
   const Units& units=getUnits();
@@ -502,6 +528,10 @@ ASM::ASM(const ActionOptions& ao):
 
   checkRead();
 
+  if(!guess_file.empty()) {
+    readGuess(guess_file);
+  }
+
   addComponent("force2");
   componentIsNotPeriodic("force2");
   value_force2=getPntrToComponent("force2");
@@ -544,6 +574,27 @@ ASM::ASM(const ActionOptions& ao):
   }
 }
 
+void ASM::readGuess(const std::string& name) {
+  unique_FILE in(fopenUTF8(name,"r"));
+  if(!in) {
+    error("cannot open GUESS_FILE "+name);
+  }
+  int npoints=0;
+  if(std::fscanf(in.get(),"%d",&npoints)!=1 || npoints<2) {
+    error("GUESS_FILE "+name+" should start with the number of points, at least 2");
+  }
+  for(int i=0; i<npoints; ++i) {
+    std::vector<double> point(ncv);
+    for(auto& x : point) {
+      if(!readNumber(in.get(),x)) {
+        error("GUESS_FILE "+name+" should have "+std::to_string(npoints)+" points with "+std::to_string(ncv)+" CVs");
+      }
+    }
+    guess.push_back(point);
+  }
+  log.printf("  initial string with %d points read from %s\n",npoints,name.c_str());
+}
+
 /// Production step, 1 for the first one. It is zero or negative during the preparation.
 /// Steps before engine_start (e.g. negative ones used by the MD code for the initial energy) do not count.
 long long ASM::localStep() const {
@@ -566,13 +617,31 @@ void ASM::initialize() {
   for(unsigned k=0; k<ncv; ++k) {
     own.cv[k]=getArgument(k);
   }
+
+  if(guess.size()==nnodes) {
+    own.cv=guess[node];
+  } else if(!guess.empty()) {
+    gatherNodes();
+    // a single metric, so that all the replicas place the nodes on the same line
+    Matrix<double> metric(ncv,ncv), inverse(ncv,ncv);
+    for(auto& n : nodes) {
+      metric=weightedSum(1.0,metric,1.0/nnodes,n.metric);
+    }
+    Invert(metric,inverse);
+    makeContinuous(guess);
+    std::vector<double> arc(1,0.0);
+    for(unsigned i=1; i<guess.size(); ++i) {
+      arc.push_back(arc.back()+metricNorm(delta(guess[i-1],guess[i]),inverse));
+    }
+    own.cv=interpolate(guess,arc,arc.back()*node/(nnodes-1));
+  }
   gatherNodes();
 
   const std::vector<double> arc=arcLengths(continuousString());
   string_length=arc.back();
   for(unsigned i=1; i<nnodes; ++i) {
     if(!(arc[i]>arc[i-1])) {
-      error("nodes "+std::to_string(i)+" and "+std::to_string(i+1)+" of the initial string are at the same point: use different initial structures");
+      error("nodes "+std::to_string(i)+" and "+std::to_string(i+1)+" of the initial string are at the same point: use different initial structures or GUESS_FILE");
     }
   }
   if(std::isnan(kappa_l)) {

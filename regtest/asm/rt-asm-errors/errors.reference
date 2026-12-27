@@ -8,3 +8,4 @@
 8 rejected: FORCE_GAMMA
 9 rejected: should be positive
 10 rejected: missing/
+11 rejected: should have 2 points with 2 CVs

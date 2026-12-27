@@ -1,0 +1,9 @@
+# the initial string is interpolated from three points, crosses the periodic boundary of p and moves after a delay
+r: DISTANCE ATOMS=3,4
+p: TORSION ATOMS=1,2,3,4
+asm: ASM ...
+  ARG=r,p ATOMS=1-4 TEMP=300 GUESS_FILE=guess.dat
+  PREPARATION_STEPS=10 START_STEP=20 PACE=5 WSTRIDE=50
+  FORCE_CONSTANT_L=5000 FORCE_CONSTANT_D=2000 GAMMA=2 POSITION_GAMMA=200 FREE_ENDS NO_RESCALE_FORCES MAV_DAMP=0.01
+...
+PRINT ARG=asm.bias FILE=colvar FMT=%10.3f STRIDE=10

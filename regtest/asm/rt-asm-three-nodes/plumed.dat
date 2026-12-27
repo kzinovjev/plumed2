@@ -1,0 +1,6 @@
+# the ends of the string are 200 degrees apart: the tangent of the second node should point to the third
+# through the node itself, not along the shortest way
+r: DISTANCE ATOMS=3,4
+p: TORSION ATOMS=1,2,3,4
+asm: ASM ARG=r,p ATOMS=1-4 TEMP=300 GUESS_FILE=guess.dat PREPARATION_STEPS=0 WSTRIDE=50 GAMMA=20 POSITION_GAMMA=2000
+PRINT ARG=asm.bias FILE=colvar FMT=%10.3f STRIDE=5

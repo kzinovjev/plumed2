@@ -11,6 +11,7 @@ function plumed_regtest_before() {
   # two replicas at the same point
   cp traj.0.xyz same.0.xyz
   cp traj.0.xyz same.1.xyz
+  echo "2 0.1 2.0" > short.dat
 }
 
 function plumed_regtest_after() {
@@ -34,5 +35,6 @@ function plumed_regtest_after() {
 8|traj|ASM ARG=r,p ATOMS=1-4 TEMP=300 FORCE_GAMMA=2000|FORCE_GAMMA
 9|traj|ASM ARG=r,p ATOMS=1-4 TEMP=300 WSTRIDE=0|should be positive
 10|traj|ASM ARG=r,p ATOMS=1-4 TEMP=300 DIR=missing|missing/
+11|traj|ASM ARG=r,p ATOMS=1-4 TEMP=300 GUESS_FILE=short.dat|should have 2 points with 2 CVs
 EOT
 }
