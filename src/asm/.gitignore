@@ -1,0 +1,10 @@
+/*
+!/.gitignore
+!/*.c
+!/*.cpp
+!/*.h
+!/Makefile
+!/README
+!/COPYRIGHT
+!/module.md
+!/module.yml

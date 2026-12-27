@@ -1,0 +1,3 @@
+chain.awk writes the trajectory of a chain of 4 atoms that moves around node i of a string with nnodes nodes.
+r is the distance between atoms 3 and 4 and p the torsion of the chain, which goes through 180 degrees
+along the string. The motion is a sum of sines, as wide as the sampling that ASM looks for.

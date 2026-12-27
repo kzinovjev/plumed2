@@ -1,0 +1,35 @@
+type=driver
+plumed_modules=asm
+mpiprocs=2
+export PLUMED_STACK_TRACE=no
+common="--multi 2 --length-units A --timestep 0.001"
+arg="$common --mc chain.mc --plumed plumed.dat --ixyz traj.xyz"
+extra_files="../trajectories/chain.awk ../trajectories/chain.mc"
+
+function plumed_regtest_before() {
+  for i in 0 1 ; do awk -v i=$i -v nnodes=2 -v nframes=130 -f chain.awk > traj.$i.xyz ; done
+  # two replicas at the same point
+  cp traj.0.xyz same.0.xyz
+  cp traj.0.xyz same.1.xyz
+}
+
+function plumed_regtest_after() {
+  # number of the test, trajectory, action, expected message
+  while IFS='|' read -r n traj input text ; do
+    { echo "r: DISTANCE ATOMS=3,4" ; echo "p: TORSION ATOMS=1,2,3,4" ; echo "q: COMBINE ARG=p COEFFICIENTS=2 PERIODIC=NO" ; echo "$input" ; } > bad$n.dat
+    $mpi $plumed driver $common --mc chain.mc --plumed bad$n.dat --ixyz $traj.xyz < /dev/null > bad$n.out 2> bad$n.err
+    if test $? -ne 0 && grep -q -F "$text" bad$n.out bad$n.err ; then
+      echo "$n rejected: $text"
+    else
+      echo "$n NOT REJECTED: $text"
+    fi
+  done > errors << 'EOT'
+1|traj|ASM ARG=r,p ATOMS=1-4|the temperature is not known
+2|traj|ASM ARG=r,p ATOMS=1-3 TEMP=300|atom 4 is used by r but it is not in ATOMS
+3|same|ASM ARG=r,p ATOMS=1-4 TEMP=300|nodes 1 and 2 of the initial string are at the same point
+4|traj|ASM ARG=p,q ATOMS=1-4 TEMP=300|cannot be inverted
+5|traj|ASM ARG=r,p ATOMS=1-4 TEMP=300 FORCE_CONSTANT_L=0|FORCE_CONSTANT_L should be positive
+6|traj|ASM ARG=r,p ATOMS=1-4 TEMP=300 FORCE_CONSTANT_D=-1|FORCE_CONSTANT_D should not be negative
+7|traj|ASM ARG=r,p ATOMS=1-4 TEMP=300 PREPARATION_STEPS=-1|should not be negative
+EOT
+}

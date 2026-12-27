@@ -1,0 +1,7 @@
+1 rejected: the temperature is not known
+2 rejected: atom 4 is used by r but it is not in ATOMS
+3 rejected: nodes 1 and 2 of the initial string are at the same point
+4 rejected: cannot be inverted
+5 rejected: FORCE_CONSTANT_L should be positive
+6 rejected: FORCE_CONSTANT_D should not be negative
+7 rejected: should not be negative
